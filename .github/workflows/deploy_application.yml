@@ -16,12 +16,22 @@ on:
         description: "Docker Image-Tag"
         required: false
         default: "latest"
+      create_admin:
+        description: "Administrator auf dem laufenden System anlegen"
+        type: boolean
+        default: false
+      admin_first_name:
+        description: "Vorname des Administrators"
+        type: string
+      admin_last_name:
+        description: "Nachname des Administrators"
+        type: string
 
 jobs:
   deploy:
     name: "Deploy kutawerk.byte-artist.de"
     runs-on: ubuntu-latest
-    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success'
+    if: (github.event_name == 'workflow_dispatch' && !inputs.create_admin) || github.event.workflow_run.conclusion == 'success'
     steps:
       - name: Checkout deployment files
         uses: actions/checkout@v4
@@ -51,14 +61,12 @@ jobs:
           GHCR_TOKEN: ${{ secrets.GHCR_TOKEN }}
           GHCR_USER: ${{ github.actor }}
           REPO_OWNER: ${{ github.repository_owner }}
-          ADMIN_PREVIOUS_EMAIL: ${{ secrets.KUTAWERK_ADMIN_PREVIOUS_EMAIL }}
-          ADMIN_NEW_EMAIL: ${{ secrets.KUTAWERK_ADMIN_NEW_EMAIL }}
         with:
           host: ${{ secrets.DEPLOY_SSH_HOST }}
           username: ${{ secrets.DEPLOY_SSH_USER }}
           key: ${{ secrets.DEPLOY_SSH_KEY }}
           port: ${{ secrets.DEPLOY_SSH_PORT || 22 }}
-          envs: DEPLOY_PATH,APP_SECRET,MYSQL_PASSWORD,MYSQL_ROOT_PASSWORD,MAILER_DSN,IMAGE_TAG,GHCR_TOKEN,GHCR_USER,REPO_OWNER,ADMIN_PREVIOUS_EMAIL,ADMIN_NEW_EMAIL
+          envs: DEPLOY_PATH,APP_SECRET,MYSQL_PASSWORD,MYSQL_ROOT_PASSWORD,MAILER_DSN,IMAGE_TAG,GHCR_TOKEN,GHCR_USER,REPO_OWNER
           script: |
             set -euo pipefail
 
@@ -155,8 +163,36 @@ jobs:
             done
 
             curl --fail --silent --show-error --header 'Host: kutawerk.byte-artist.de' http://127.0.0.1:8098/ >/dev/null
-            if [ -n "${ADMIN_NEW_EMAIL:-}" ] || [ -n "${ADMIN_PREVIOUS_EMAIL:-}" ]; then
-              docker exec kutawerk_php php bin/console app:user:change-admin-email --no-interaction \
-                "${ADMIN_PREVIOUS_EMAIL:?}" "${ADMIN_NEW_EMAIL:?}"
-            fi
             docker image prune -f
+
+  create-admin:
+    name: "Create production administrator"
+    runs-on: ubuntu-latest
+    if: github.event_name == 'workflow_dispatch' && inputs.create_admin
+    steps:
+      - name: Create administrator via SSH
+        uses: appleboy/ssh-action@v1
+        env:
+          ADMIN_EMAIL: ${{ secrets.KUTAWERK_ADMIN_NEW_EMAIL }}
+          ADMIN_FIRST_NAME: ${{ inputs.admin_first_name }}
+          ADMIN_LAST_NAME: ${{ inputs.admin_last_name }}
+        with:
+          host: ${{ secrets.DEPLOY_SSH_HOST }}
+          username: ${{ secrets.DEPLOY_SSH_USER }}
+          key: ${{ secrets.DEPLOY_SSH_KEY }}
+          port: ${{ secrets.DEPLOY_SSH_PORT || 22 }}
+          envs: ADMIN_EMAIL,ADMIN_FIRST_NAME,ADMIN_LAST_NAME
+          script: |
+            set -euo pipefail
+            unset DOCKER_HOST
+            export DOCKER_CONTEXT=rootless
+            exec 9>"$HOME/.rootless-deploy.lock"
+            flock -w 300 9
+            : "${ADMIN_EMAIL:?}" "${ADMIN_FIRST_NAME:?}" "${ADMIN_LAST_NAME:?}"
+            if docker exec kutawerk_php php bin/console app:user:change-admin-email --no-interaction "${ADMIN_EMAIL}" "${ADMIN_EMAIL}"; then
+              exit 0
+            fi
+            INITIAL_PASSWORD=$(docker exec kutawerk_php php -r 'echo bin2hex(random_bytes(24));')
+            docker exec kutawerk_php php bin/console app:user:create-admin --no-interaction \
+              "${ADMIN_EMAIL}" "${ADMIN_FIRST_NAME}" "${ADMIN_LAST_NAME}" --password="${INITIAL_PASSWORD}"
+            docker exec kutawerk_php php bin/console app:user:change-admin-email --no-interaction "${ADMIN_EMAIL}" "${ADMIN_EMAIL}"
