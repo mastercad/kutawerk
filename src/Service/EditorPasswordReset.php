@@ -9,10 +9,11 @@ use App\Repository\UserRepository;
 use Doctrine\DBAL\Connection;
 use Doctrine\DBAL\Types\Types;
 use Psr\Log\LoggerInterface;
+use Symfony\Bridge\Twig\Mime\TemplatedEmail;
 use Symfony\Component\DependencyInjection\Attribute\Autowire;
 use Symfony\Component\Mailer\Exception\TransportExceptionInterface;
 use Symfony\Component\Mailer\MailerInterface;
-use Symfony\Component\Mime\Email;
+use Symfony\Component\Mime\Address;
 use Symfony\Component\PasswordHasher\Hasher\UserPasswordHasherInterface;
 use Symfony\Component\Routing\Generator\UrlGeneratorInterface;
 
@@ -64,9 +65,13 @@ final class EditorPasswordReset
         ], UrlGeneratorInterface::ABSOLUTE_PATH);
 
         try {
-            $this->send($user, 'KuTaWerk – Passwort zurücksetzen',
-                "Über diesen Link kannst du ein neues Passwort für den KuTaWerk-Editor setzen. Der Link ist 30 Minuten gültig.\n\n"
-                .$url."\n\nWenn du kein neues Passwort angefordert hast, kannst du diese Nachricht ignorieren.");
+            $this->send(
+                $user,
+                'Passwort zurücksetzen',
+                'Über den Link kannst du ein neues Passwort für den KuTaWerk-Editor festlegen. Der Link ist 30 Minuten gültig.',
+                'Wenn du kein neues Passwort angefordert hast, kannst du diese E-Mail ignorieren.',
+                $url,
+            );
         } catch (TransportExceptionInterface) {
             $this->connection->executeStatement(
                 'UPDATE users SET password_reset_hash = NULL, password_reset_expires_at = NULL
@@ -114,16 +119,28 @@ final class EditorPasswordReset
     public function notify(User $user): void
     {
         try {
-            $this->send($user, 'KuTaWerk – Passwort geändert',
-                'Das Passwort für deinen KuTaWerk-Editor wurde geändert. Wenn du das Passwort nicht selbst geändert hast, wende dich bitte an die Administration.');
+            $this->send(
+                $user,
+                'Passwort geändert',
+                'Das Passwort für deinen KuTaWerk-Editor wurde geändert.',
+                'Wenn du das Passwort nicht selbst geändert hast, wende dich bitte an die Administration.',
+            );
         } catch (TransportExceptionInterface) {
             $this->logger->error('Die Bestätigung über das geänderte Editor-Passwort konnte nicht versendet werden.');
         }
     }
 
-    private function send(User $user, string $subject, string $message): void
+    private function send(User $user, string $title, string $message, string $notice, ?string $url = null): void
     {
-        $this->mailer->send((new Email())->from($this->from)->to($user->getUserIdentifier())->subject($subject)->text($message));
+        $text = $url === null ? [$message, $notice] : [$message, $url, $notice];
+
+        $this->mailer->send((new TemplatedEmail())
+            ->from(new Address($this->from, 'KuTaWerk-Redaktion'))
+            ->to($user->getUserIdentifier())
+            ->subject('KuTaWerk – '.$title)
+            ->htmlTemplate('emails/editor-password.html.twig')
+            ->context(['title' => $title, 'message' => $message, 'notice' => $notice, 'url' => $url])
+            ->text(implode("\n\n", $text)));
     }
 
     private function tokenHash(User $user, string $token): string
