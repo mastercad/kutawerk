@@ -16,12 +16,22 @@ on:
 
 env:
   REGISTRY: ghcr.io
-  PHP_IMAGE: ghcr.io/${{ github.repository_owner }}/kutawerk-php
-  WEB_IMAGE: ghcr.io/${{ github.repository_owner }}/kutawerk-web
 
 jobs:
   build-push:
-    name: "Build & Push"
+    name: "Build & Push ${{ matrix.image }}"
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - image: php
+            dockerfile: Dockerfile
+            target: php
+          - image: web
+            dockerfile: Dockerfile
+            target: web
+          - image: db
+            dockerfile: docker/mysql/Dockerfile
     runs-on: ubuntu-latest
     if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
     permissions:
@@ -30,6 +40,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
@@ -41,61 +53,50 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GHCR_TOKEN }}
 
-      - name: PHP image metadata
-        id: meta-php
+      - name: Image metadata
+        id: metadata
         uses: docker/metadata-action@v5
         with:
-          images: ${{ env.PHP_IMAGE }}
+          images: ${{ env.REGISTRY }}/${{ github.repository_owner }}/kutawerk-${{ matrix.image }}
           tags: |
-            type=sha,prefix=sha-
+            type=raw,value=sha-${{ github.event.workflow_run.head_sha || github.sha }}
             type=ref,event=tag
             type=raw,value=latest,enable=${{ github.ref == 'refs/heads/master' || github.event_name == 'workflow_run' }}
             type=raw,value=${{ inputs.tag }},enable=${{ inputs.tag != '' }}
 
-      - name: Web image metadata
-        id: meta-web
-        uses: docker/metadata-action@v5
-        with:
-          images: ${{ env.WEB_IMAGE }}
-          tags: |
-            type=sha,prefix=sha-
-            type=ref,event=tag
-            type=raw,value=latest,enable=${{ github.ref == 'refs/heads/master' || github.event_name == 'workflow_run' }}
-            type=raw,value=${{ inputs.tag }},enable=${{ inputs.tag != '' }}
-
-      - name: Build PHP image
+      - name: Build image
         uses: docker/build-push-action@v6
         with:
           context: .
-          file: Dockerfile
-          target: php
+          file: ${{ matrix.dockerfile }}
+          target: ${{ matrix.target }}
           load: true
-          tags: ${{ steps.meta-php.outputs.tags }}
-          labels: ${{ steps.meta-php.outputs.labels }}
-          cache-from: type=gha,scope=kutawerk-php
-          cache-to: type=gha,mode=max,scope=kutawerk-php
-      - name: Resolve php scan reference
-        id: scan-ref-php
+          tags: ${{ steps.metadata.outputs.tags }}
+          labels: ${{ matrix.image == 'db' && format('org.opencontainers.image.revision={0}', hashFiles('docker/mysql/Dockerfile')) || steps.metadata.outputs.labels }}
+          cache-from: type=gha,scope=kutawerk-${{ matrix.image }}
+          cache-to: type=gha,mode=max,scope=kutawerk-${{ matrix.image }}
+      - name: Resolve scan reference
+        id: scan-ref
         env:
-          IMAGE_TAGS: ${{ steps.meta-php.outputs.tags }}
+          IMAGE_TAGS: ${{ steps.metadata.outputs.tags }}
         run: printf 'image=%s\n' "${IMAGE_TAGS%%$'\n'*}" >> "$GITHUB_OUTPUT"
-      - name: Scan php image
+      - name: Scan image
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         env:
           TRIVY_IGNOREFILE: /dev/null
         with:
           trivy-config: /dev/null
-          image-ref: ${{ steps.scan-ref-php.outputs.image }}
+          image-ref: ${{ steps.scan-ref.outputs.image }}
           scanners: vuln
           severity: HIGH,CRITICAL
           ignore-unfixed: 'false'
           format: json
-          output: trivy-php-report.json
+          output: trivy-report.json
           exit-code: '0'
           cache: 'false'
       - name: Evaluate high and critical findings
         run: |
-          jq -e '.ArtifactType == "container_image" and (.Results | type == "array" and length > 0)' trivy-php-report.json >/dev/null
+          jq -e '.ArtifactType == "container_image" and (.Results | type == "array" and length > 0)' trivy-report.json >/dev/null
           jq -e '
             [.Results[] | .Vulnerabilities[]? |
               select(.Severity == "HIGH" or .Severity == "CRITICAL")] as $findings |
@@ -104,60 +105,11 @@ jobs:
               .Severity, .VulnerabilityID, .PkgName, .InstalledVersion, (.FixedVersion // "")
             ] | @tsv) | join("\n") + "\n" | stderr) |
             ($findings | all((.FixedVersion // "") == ""))
-          ' trivy-php-report.json >/dev/null
+          ' trivy-report.json >/dev/null
 
-      - name: Build web image
-        uses: docker/build-push-action@v6
-        with:
-          context: .
-          file: Dockerfile
-          target: web
-          load: true
-          tags: ${{ steps.meta-web.outputs.tags }}
-          labels: ${{ steps.meta-web.outputs.labels }}
-          cache-from: type=gha,scope=kutawerk-web
-          cache-to: type=gha,mode=max,scope=kutawerk-web
-      - name: Resolve web scan reference
-        id: scan-ref-web
+      - name: Publish checked tags
         env:
-          IMAGE_TAGS: ${{ steps.meta-web.outputs.tags }}
-        run: printf 'image=%s\n' "${IMAGE_TAGS%%$'\n'*}" >> "$GITHUB_OUTPUT"
-      - name: Scan web image
-        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
-        env:
-          TRIVY_IGNOREFILE: /dev/null
-        with:
-          trivy-config: /dev/null
-          image-ref: ${{ steps.scan-ref-web.outputs.image }}
-          scanners: vuln
-          severity: HIGH,CRITICAL
-          ignore-unfixed: 'false'
-          format: json
-          output: trivy-web-report.json
-          exit-code: '0'
-          cache: 'false'
-      - name: Evaluate high and critical findings
-        run: |
-          jq -e '.ArtifactType == "container_image" and (.Results | type == "array" and length > 0)' trivy-web-report.json >/dev/null
-          jq -e '
-            [.Results[] | .Vulnerabilities[]? |
-              select(.Severity == "HIGH" or .Severity == "CRITICAL")] as $findings |
-            ($findings | map([
-              (if (.FixedVersion // "") == "" then "WARNING: no fix" else "BLOCK: fix available" end),
-              .Severity, .VulnerabilityID, .PkgName, .InstalledVersion, (.FixedVersion // "")
-            ] | @tsv) | join("\n") + "\n" | stderr) |
-            ($findings | all((.FixedVersion // "") == ""))
-          ' trivy-web-report.json >/dev/null
-      - name: Publish checked php tags
-        env:
-          IMAGE_TAGS: ${{ steps.meta-php.outputs.tags }}
-        run: |
-          while IFS= read -r tag; do
-            if [[ -n "$tag" ]]; then docker push "$tag"; fi
-          done <<< "$IMAGE_TAGS"
-      - name: Publish checked web tags
-        env:
-          IMAGE_TAGS: ${{ steps.meta-web.outputs.tags }}
+          IMAGE_TAGS: ${{ steps.metadata.outputs.tags }}
         run: |
           while IFS= read -r tag; do
             if [[ -n "$tag" ]]; then docker push "$tag"; fi

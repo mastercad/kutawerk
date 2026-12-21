@@ -25,6 +25,8 @@ jobs:
     steps:
       - name: Checkout deployment files
         uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
 
       - name: Copy deployment files
         uses: appleboy/scp-action@v1
@@ -45,16 +47,18 @@ jobs:
           MYSQL_PASSWORD: ${{ secrets.MYSQL_PASSWORD }}
           MYSQL_ROOT_PASSWORD: ${{ secrets.MYSQL_ROOT_PASSWORD }}
           MAILER_DSN: ${{ secrets.MAILER_DSN }}
-          IMAGE_TAG: ${{ inputs.image_tag || 'latest' }}
+          IMAGE_TAG: ${{ inputs.image_tag || format('sha-{0}', github.event.workflow_run.head_sha) }}
           GHCR_TOKEN: ${{ secrets.GHCR_TOKEN }}
           GHCR_USER: ${{ github.actor }}
           REPO_OWNER: ${{ github.repository_owner }}
+          ADMIN_PREVIOUS_EMAIL: ${{ secrets.KUTAWERK_ADMIN_PREVIOUS_EMAIL }}
+          ADMIN_NEW_EMAIL: ${{ secrets.KUTAWERK_ADMIN_NEW_EMAIL }}
         with:
           host: ${{ secrets.DEPLOY_SSH_HOST }}
           username: ${{ secrets.DEPLOY_SSH_USER }}
           key: ${{ secrets.DEPLOY_SSH_KEY }}
           port: ${{ secrets.DEPLOY_SSH_PORT || 22 }}
-          envs: DEPLOY_PATH,APP_SECRET,MYSQL_PASSWORD,MYSQL_ROOT_PASSWORD,MAILER_DSN,IMAGE_TAG,GHCR_TOKEN,GHCR_USER,REPO_OWNER
+          envs: DEPLOY_PATH,APP_SECRET,MYSQL_PASSWORD,MYSQL_ROOT_PASSWORD,MAILER_DSN,IMAGE_TAG,GHCR_TOKEN,GHCR_USER,REPO_OWNER,ADMIN_PREVIOUS_EMAIL,ADMIN_NEW_EMAIL
           script: |
             set -euo pipefail
 
@@ -69,12 +73,14 @@ jobs:
             fi
             cd "${DEPLOY_PATH}"
 
+            DATABASE_IMAGE="ghcr.io/${REPO_OWNER}/kutawerk-db:${IMAGE_TAG}"
             umask 077
             {
               printf 'APP_ENV=prod\n'
               printf 'APP_SECRET=%s\n' "${APP_SECRET}"
               printf 'MYSQL_PASSWORD=%s\n' "${MYSQL_PASSWORD}"
               printf 'MYSQL_ROOT_PASSWORD=%s\n' "${MYSQL_ROOT_PASSWORD}"
+              printf 'MYSQL_IMAGE=%s\n' "${DATABASE_IMAGE}"
               printf 'MAILER_DSN=%s\n' "${MAILER_DSN:-null://null}"
               printf 'MAILER_FROM=info@kutawerk.de\n'
               printf 'KUTAWERK_DEFAULT_URI=https://kutawerk.byte-artist.de\n'
@@ -89,18 +95,34 @@ jobs:
 
             test "$(command -v docker)" = /usr/local/bin/docker
             COMPOSE='docker compose -f docker-compose.prod.yml --env-file .env.docker'
+            EXISTING_IMAGE=''
             if docker container inspect kutawerk_database >/dev/null 2>&1; then
               EXISTING_COMPOSE_PROJECT=$(docker container inspect --format='{{ index .Config.Labels "com.docker.compose.project" }}' kutawerk_database)
-              if [ -n "${EXISTING_COMPOSE_PROJECT}" ]; then
-                export COMPOSE_PROJECT_NAME="${EXISTING_COMPOSE_PROJECT}"
+              test -n "${EXISTING_COMPOSE_PROJECT}"
+              export COMPOSE_PROJECT_NAME="${EXISTING_COMPOSE_PROJECT}"
+              EXISTING_IMAGE=$(docker container inspect --format='{{.Image}}' kutawerk_database)
+              EXISTING_VOLUME=$(docker container inspect --format='{{range .Mounts}}{{if eq .Destination "/var/lib/mysql"}}{{.Name}}{{end}}{{end}}' kutawerk_database)
+              EXPECTED_VOLUME=$(${COMPOSE} config --format json | jq -er '.volumes.database_data.name')
+              if [ -z "${EXISTING_VOLUME}" ] || [ "${EXISTING_VOLUME}" != "${EXPECTED_VOLUME}" ]; then
+                echo 'Deployment stopped because the database volume does not match the running container.' >&2
+                exit 1
               fi
-              MYSQL_IMAGE=$(docker container inspect --format='{{.Image}}' kutawerk_database)
-              export MYSQL_IMAGE
-              ${COMPOSE} pull migrations uploads-init php web
+            fi
+
+            ${COMPOSE} pull
+            NEXT_DATABASE_IMAGE=$(docker image inspect --format='{{.Id}}' "${DATABASE_IMAGE}")
+            if [ -n "${EXISTING_IMAGE}" ] && [ "${EXISTING_IMAGE}" != "${NEXT_DATABASE_IMAGE}" ]; then
+              EXISTING_VERSION=$(docker image inspect --format='{{range .Config.Env}}{{println .}}{{end}}' "${EXISTING_IMAGE}" | sed -n 's/^MYSQL_VERSION=//p')
+              NEXT_VERSION=$(docker image inspect --format='{{range .Config.Env}}{{println .}}{{end}}' "${NEXT_DATABASE_IMAGE}" | sed -n 's/^MYSQL_VERSION=//p')
+              if [ -z "${EXISTING_VERSION}" ] || [ "${EXISTING_VERSION}" != "${NEXT_VERSION}" ]; then
+                echo 'Deployment stopped because replacing the database image would change the MySQL version.' >&2
+                exit 1
+              fi
+            fi
+            if [ "${EXISTING_IMAGE}" = "${NEXT_DATABASE_IMAGE}" ]; then
               docker start kutawerk_database >/dev/null
             else
-              ${COMPOSE} pull
-              ${COMPOSE} up -d --pull never --no-build database
+              ${COMPOSE} up -d --no-deps --pull never --no-build database
             fi
 
             for i in $(seq 1 20); do
@@ -133,4 +155,8 @@ jobs:
             done
 
             curl --fail --silent --show-error --header 'Host: kutawerk.byte-artist.de' http://127.0.0.1:8098/ >/dev/null
+            if [ -n "${ADMIN_NEW_EMAIL:-}" ] || [ -n "${ADMIN_PREVIOUS_EMAIL:-}" ]; then
+              docker exec kutawerk_php php bin/console app:user:change-admin-email --no-interaction \
+                "${ADMIN_PREVIOUS_EMAIL:?}" "${ADMIN_NEW_EMAIL:?}"
+            fi
             docker image prune -f
