@@ -17,6 +17,9 @@ die Container. Auf dem Server wird kein Git-Repository angelegt.
 - `MAILER_DSN`: produktiver Symfony-Mailer-DSN
 - `GHCR_TOKEN`: Token mit `read:packages` und `write:packages`
 
+Die GitHub-Variable `MAILER_FROM` legt die Absenderadresse fest. Sie muss zum
+SMTP-Zugang passen. Ohne Variable verwendet der Deploy `info@kutawerk.de`.
+
 ## Einmalige Servereinrichtung
 
 1. DNS für `kutawerk.byte-artist.de` auf den Server zeigen lassen.
