@@ -24,6 +24,7 @@ security:
                 target: home
     access_control:
         - { path: ^/editor/login$, roles: PUBLIC_ACCESS }
+        - { path: '^/editor/password-reset(?:/|$)', roles: PUBLIC_ACCESS }
         - { path: ^/invitation/, roles: PUBLIC_ACCESS }
         - { path: ^/password/, roles: ROLE_USER }
         - { path: ^/editor, roles: ROLE_USER }

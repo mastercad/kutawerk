@@ -36,6 +36,10 @@ class User implements UserInterface, PasswordAuthenticatedUserInterface
     private array $permissions = [];
     #[ORM\Column(nullable: true)]
     private ?string $password = null;
+    #[ORM\Column(length: 64, nullable: true)]
+    private ?string $passwordResetHash = null;
+    #[ORM\Column(nullable: true)]
+    private ?\DateTimeImmutable $passwordResetExpiresAt = null;
     #[ORM\Column]
     private bool $active = true;
     #[ORM\Column]
@@ -58,7 +62,18 @@ class User implements UserInterface, PasswordAuthenticatedUserInterface
     public function __construct() { $this->departments = new ArrayCollection(); }
     public function getId(): ?int { return $this->id; }
     public function getEmail(): ?string { return $this->email; }
-    public function setEmail(?string $email): self { $email = $email !== null ? mb_strtolower(trim($email)) : null; $this->email = $email !== '' ? $email : null; return $this; }
+    public function setEmail(?string $email): self
+    {
+        $email = $email !== null ? mb_strtolower(trim($email)) : null;
+        $email = $email !== '' ? $email : null;
+        if ($email !== $this->email) {
+            $this->passwordResetHash = null;
+            $this->passwordResetExpiresAt = null;
+        }
+        $this->email = $email;
+
+        return $this;
+    }
     public function getFirstName(): string { return $this->firstName; }
     public function setFirstName(string $value): self { $this->firstName = trim($value); return $this; }
     public function getLastName(): string { return $this->lastName; }
@@ -71,7 +86,16 @@ class User implements UserInterface, PasswordAuthenticatedUserInterface
     public function setPermissions(array $permissions): self { $this->permissions = array_values(array_unique($permissions)); return $this; }
     public function hasPermission(string $permission): bool { return in_array('ROLE_ADMIN', $this->getRoles(), true) || in_array($permission, $this->permissions, true); }
     public function getPassword(): ?string { return $this->password; }
-    public function setPassword(string $password): self { $this->password = $password; return $this; }
+    public function getPasswordResetHash(): ?string { return $this->passwordResetHash; }
+    public function getPasswordResetExpiresAt(): ?\DateTimeImmutable { return $this->passwordResetExpiresAt; }
+    public function setPassword(string $password): self
+    {
+        $this->password = $password;
+        $this->passwordResetHash = null;
+        $this->passwordResetExpiresAt = null;
+
+        return $this;
+    }
     public function eraseCredentials(): void {}
     public function isActive(): bool { return $this->active; }
     public function setActive(bool $active): self { $this->active = $active; return $this; }
