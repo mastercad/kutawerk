@@ -87,20 +87,20 @@ jobs:
 
             printf '%s' "${GHCR_TOKEN}" | docker login ghcr.io -u "${GHCR_USER}" --password-stdin
 
+            test "$(command -v docker)" = /usr/local/bin/docker
+            COMPOSE='docker compose -f docker-compose.prod.yml --env-file .env.docker'
             if docker container inspect kutawerk_database >/dev/null 2>&1; then
               EXISTING_COMPOSE_PROJECT=$(docker container inspect --format='{{ index .Config.Labels "com.docker.compose.project" }}' kutawerk_database)
               if [ -n "${EXISTING_COMPOSE_PROJECT}" ]; then
                 export COMPOSE_PROJECT_NAME="${EXISTING_COMPOSE_PROJECT}"
               fi
+              MYSQL_IMAGE=$(docker container inspect --format='{{.Image}}' kutawerk_database)
+              export MYSQL_IMAGE
+              ${COMPOSE} pull migrations uploads-init php web
               docker start kutawerk_database >/dev/null
-            fi
-
-            COMPOSE='docker compose -f docker-compose.prod.yml --env-file .env.docker'
-            ${COMPOSE} pull
-            test "$(command -v docker)" = /usr/local/bin/docker
-
-            if ! docker container inspect kutawerk_database >/dev/null 2>&1; then
-              ${COMPOSE} up -d database
+            else
+              ${COMPOSE} pull
+              ${COMPOSE} up -d --pull never --no-build database
             fi
 
             for i in $(seq 1 20); do
@@ -116,7 +116,9 @@ jobs:
             done
 
             ${COMPOSE} run --rm --no-deps migrations
-            ${COMPOSE} up -d --pull never --no-build --remove-orphans php web
+            ${COMPOSE} run --rm --no-deps uploads-init
+            ${COMPOSE} up -d --no-deps --pull never --no-build --wait --wait-timeout 60 php
+            ${COMPOSE} up -d --no-deps --pull never --no-build web
 
             for i in $(seq 1 12); do
               STATUS=$(docker inspect --format='{{.State.Health.Status}}' kutawerk_web 2>/dev/null || echo starting)
